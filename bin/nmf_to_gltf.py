@@ -90,15 +90,14 @@ multi-material mesh becomes one primitive per material, each with its own
 flat vertex range - the `PolygonVertexIndex`/`poly_mat_indices`
 `NmfSceneConverter` already computed are reused here directly.
 
-Two-sided rendering: `material.doubleSided` is set from the source
-`MESH.backface_culling` flag (`main()` attaches it to each processed mesh
-node - see there and `GltfSceneAssembler._build_material`). The raw flag
-correlates on real assets with 0 on thin/open geometry - glass panes,
-open cylinders/tori, interior-facing surfaces - and 1 (~91% of meshes) on
-closed volumes; `doubleSided` is deliberately the *inverse* of the flag's
-own name (`backface_culling=1` -> `doubleSided=True`, `=0` ->
-`doubleSided=False`) - confirmed with the user after that correlation was
-found, not a guess. `NmfSceneConverter`
+Two-sided rendering: `material.doubleSided` is derived from the source
+`MESH.backface_culling` render flag (`main()` attaches it to each processed
+mesh node - see there and `GltfSceneAssembler._build_material`). The flag
+means what its name says: `1` enables backface culling, so glTF gets
+`doubleSided=False`; `0` disables culling, so glTF gets `doubleSided=True`.
+This is particularly important for thin/open geometry such as flat finger
+polygons, glass panes, and open cylinders/tori. The flag is per-MESH, not
+per-triangle or per-material. `NmfSceneConverter`
 used to unconditionally double every mesh's triangle count with an
 identically-wound "mirrored" copy for this instead (`_convert_mesh_node`'s
 old `mirrored_ibuf`) - removed once we found it never worked in the first
@@ -419,10 +418,8 @@ class GltfSceneAssembler:
             # default look a lower roughness would give every material).
             "roughnessFactor": 1.0,
         }
-        # `double_sided` comes from the owning mesh's `backface_culling`
-        # flag, deliberately inverted from that flag's own name - see the
-        # module docstring's "Two-sided rendering" note and
-        # `GltfSceneAssembler._build_mesh_primitives`.
+        # `double_sided` is the glTF translation of the owning MESH's
+        # `backface_culling` flag; see `_build_mesh_primitives`.
         material = {
             "name": mat["mat_name"],
             "pbrMetallicRoughness": pbr,
@@ -477,18 +474,20 @@ class GltfSceneAssembler:
         uv_direct = node["UV"]
         normals = node["Normals"]
 
-        # `backface_culling` is a per-MESH NMF field (not per-material),
-        # attached to this node by `main()` from the raw NMF data since
-        # the shared `NmfSceneConverter` processed-node output doesn't
-        # carry it - see `_build_material`'s docstring. Missing (e.g. a
-        # synthetic node) defaults to 1, the overwhelming majority case.
-        # Inverted from the flag's own name on purpose (confirmed with
-        # the user after the data-only correlation - see module
-        # docstring - pointed the other way): `backface_culling=1`
-        # (~91% of meshes, closed volumes) maps to `doubleSided=True`,
-        # `backface_culling=0` (~9%, thin/open geometry) to
-        # `doubleSided=False`.
-        double_sided = node.get("backface_culling", 1) == 1
+        # `backface_culling` is a per-MESH NMF render flag (not
+        # per-material), attached by `main()` from the raw NMF node.
+        # Interpret the flag literally: 1 = culling enabled (one-sided),
+        # 0 = culling disabled (two-sided). glTF's `doubleSided` expresses
+        # the opposite property, hence the explicit comparison with 0.
+        # Missing flags default to 1, preserving the NMF default of
+        # backface culling enabled rather than silently making it two-sided.
+        backface_culling = node.get("backface_culling", 1)
+        if backface_culling not in (0, 1):
+            raise ValueError(
+                f"Unexpected backface_culling value {backface_culling!r} "
+                f"on mesh {node.get('node_name', '<unnamed>')!r}; expected 0 or 1"
+            )
+        double_sided = backface_culling == 0
 
         materials_data = node.get("materials_data") or []
         material_indices = [
@@ -997,7 +996,17 @@ def main():
     }
     for sn in scene_nodes:
         if sn.get("node_type") == "mesh":
-            sn["backface_culling"] = raw_backface_culling.get(sn["id"], 1)
+            flag = raw_backface_culling.get(sn["id"], 1)
+            sn["backface_culling"] = flag
+            if flag not in (0, 1):
+                raise ValueError(
+                    f"Unexpected backface_culling value {flag!r} "
+                    f"on mesh {sn.get('node_name', '<unnamed>')!r}; expected 0 or 1"
+                )
+            debug_output(
+                f"[culling] {sn.get('node_name', '<unnamed>')}: "
+                f"NMF backface_culling={flag} -> glTF doubleSided={flag == 0}"
+            )
 
     debug_output("Building glTF structure...")
     assembler = GltfSceneAssembler()
