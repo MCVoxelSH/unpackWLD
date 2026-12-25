@@ -298,84 +298,28 @@ class NmfSceneConverter:
         ]
 
     @staticmethod
-    def _correct_triangle_winding(ibuf, vbuf, expected_alignment=-1.0):
-        """Checks each triangle against its NMF-authored vertex normals.
-
-        NMF uses the game's left-handed Direct3D coordinate system. The
-        ordinary cross product in this converter is right-handed, so a
-        correctly wound source triangle normally has a geometric cross
-        product pointing opposite to the authored NMF normal. A previous
-        version assumed the opposite and therefore flipped valid triangles.
-
-        `expected_alignment` is -1 for a positive-determinant transform baked
-        into the mesh (the normal case), and +1 when the baked transform has
-        a negative determinant. That reflection reverses the baked geometry's
-        orientation. This check is per triangle, so genuinely inconsistent
-        source faces can still be isolated. Returns
-        (corrected_indices, flipped_count, checked_count, skipped_count).
-
-        Must run after `_assign_polygon_materials` has added material-local
-        vertex offsets, so each triangle uses the correct vertex block.
-        """
-        if not ibuf or not vbuf or len(vbuf[0]) <= 5:
-            return [list(t) for t in ibuf], 0, 0, len(ibuf)
-
-        positions = [[float(v[0]), float(v[1]), float(v[2])] for v in vbuf]
-        authored_normals = [
-            [float(v[3]), float(v[4]), float(v[5])] for v in vbuf
-        ]
-
-        corrected = []
-        flipped_count = 0
-        checked_count = 0
-        skipped_count = 0
-
-        for tri in ibuf:
-            a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
-            if min(a, b, c) < 0 or max(a, b, c) >= len(positions):
-                corrected.append([a, b, c])
-                skipped_count += 1
-                continue
-
-            p0, p1, p2 = positions[a], positions[b], positions[c]
-            geom = NmfSceneConverter._cross(
-                NmfSceneConverter._sub(p1, p0),
-                NmfSceneConverter._sub(p2, p0),
-            )
-            geom_len = NmfSceneConverter._len3(geom)
-            n_avg = [
-                authored_normals[a][0] + authored_normals[b][0] + authored_normals[c][0],
-                authored_normals[a][1] + authored_normals[b][1] + authored_normals[c][1],
-                authored_normals[a][2] + authored_normals[b][2] + authored_normals[c][2],
-            ]
-            normal_len = NmfSceneConverter._len3(n_avg)
-
-            if (
-                not math.isfinite(geom_len)
-                or not math.isfinite(normal_len)
-                or geom_len < 1e-10
-                or normal_len < 1e-10
-                or not all(math.isfinite(x) for x in geom)
-                or not all(math.isfinite(x) for x in n_avg)
-            ):
-                corrected.append([a, b, c])
-                skipped_count += 1
-                continue
-
-            agreement = NmfSceneConverter._dot(geom, n_avg) / (geom_len * normal_len)
-            checked_count += 1
-
-            # A valid LH NMF triangle has negative agreement in the ordinary
-            # RH cross-product basis. If the baked transform is mirrored,
-            # expected_alignment is positive instead. Flip only a clear
-            # disagreement; leave near-perpendicular cases untouched.
-            if agreement * expected_alignment < -0.05:
-                corrected.append([a, c, b])
-                flipped_count += 1
-            else:
-                corrected.append([a, b, c])
-
-        return corrected, flipped_count, checked_count, skipped_count
+    def _is_hierarchy_mirrored(node, index_map, fold):
+        """True if the node hierarchy exported above this mesh (including the
+        ROOT axis swap) has a negative determinant. Static nodes that were
+        baked into the vertices are not part of that hierarchy."""
+        sign = 1.0
+        parent = index_map.get(node.get("parent"))
+        while parent:
+            payload = parent["payload"]
+            if parent["index"] not in fold.fold_as_identity and "local_matrix" in payload:
+                if parent["type"] != "ROOT" and payload.get("animation"):
+                    sx, sy, sz = payload["scale"]
+                    det = sx * sy * sz
+                else:
+                    det = NmfSceneConverter._determinant_3x3(
+                        NmfSceneConverter._dx_to_blender_matrix(payload["local_matrix"])
+                    )
+                    if parent["type"] == "ROOT":
+                        det = -det  # the Y/Z swap in _convert_root_node
+                if det < 0:
+                    sign = -sign
+            parent = index_map.get(parent.get("parent"))
+        return sign < 0
 
     @staticmethod
     def _make_polygon_vertex_index_from_tris(ibuf):
@@ -416,16 +360,11 @@ class NmfSceneConverter:
         return edges_positions
 
     @staticmethod
-    def _build_fbx_normals_flat(verts, ibuf, normal_sign=-1.0):
-        """Build flat per-face normals from geometry.
-
-        NMF's source coordinate system is left-handed (Direct3D). The
-        ordinary cross product used here is right-handed, so its result is
-        negated in the normal case to match the source engine's outward
-        normals. If a negative-determinant ancestor transform was baked into
-        the vertex positions, the caller passes +1 instead. The mesh remains
-        flat-shaded; vertex positions and index order are not duplicated.
-        """
+    def _build_fbx_normals_flat(verts, ibuf):
+        """Flat per-face normals from the exported vertex positions and index
+        order, so that a normal always points to its triangle's front side.
+        The stored vbuf normals are not used: their direction relative to the
+        winding differs from mesh to mesh."""
         normals = []
         normals_w = []
         for a, b, c in ibuf:
@@ -434,8 +373,7 @@ class NmfSceneConverter:
             v2 = verts[c]
             e1 = NmfSceneConverter._sub(v1, v0)
             e2 = NmfSceneConverter._sub(v2, v0)
-            cross = NmfSceneConverter._cross(e1, e2)
-            n = tuple(normal_sign * x for x in NmfSceneConverter._normalize(cross))
+            n = NmfSceneConverter._normalize(NmfSceneConverter._cross(e1, e2))
             for _ in range(3):
                 normals.extend(n)
                 normals_w.append(1.0)
@@ -1813,7 +1751,7 @@ class NmfSceneConverter:
                     )
         return channels, corrections
 
-    def _convert_mesh_node(self, node, fold):
+    def _convert_mesh_node(self, node, fold, mirrored_hierarchy=False):
         unpacked = node["payload"]
         raw_vbuf = unpacked["vertices"]
 
@@ -1834,35 +1772,18 @@ class NmfSceneConverter:
         materials_in = unpacked.get("materials", []) or []
         poly_mat_indices = self._assign_polygon_materials(raw_ibuf, materials_in)
 
-        # NMF uses a left-handed Direct3D coordinate system. The standard
-        # right-handed cross product therefore points opposite to the
-        # authored NMF vertex normals for correctly wound source triangles.
-        # If a negative-determinant static ancestor was baked into these
-        # vertices, that bake reverses the expected relationship once more.
-        bake_det = self._determinant_3x3(bake_matrix) if bake_matrix is not None else 1.0
-        expected_alignment = -1.0 if bake_det >= 0.0 else 1.0
-
-        # Material-local indices must be resolved before per-triangle checks.
-        # This version uses the source handedness rather than assuming a
-        # right-handed input mesh.
-        raw_ibuf, flipped_count, checked_count, skipped_count = (
-            self._correct_triangle_winding(
-                raw_ibuf, raw_vbuf, expected_alignment=expected_alignment
-            )
-        )
-        DEBUG and debug_output(
-            f"[winding] '{node['name']}': expected NMF-normal alignment="
-            f"{expected_alignment:+.0f}; flipped {flipped_count}/"
-            f"{checked_count} checked triangles"
-            + (f"; skipped {skipped_count}" if skipped_count else "")
-        )
+        # The source winding is made for the left-handed, Y-up engine. The
+        # Y/Z swap changes handedness, so every triangle is reversed. This does
+        # not depend on baked matrices or on the stored normals. A mirrored
+        # node hierarchy is the exception: viewers flip the front face for a
+        # negative determinant themselves.
+        if not mirrored_hierarchy:
+            raw_ibuf = [[a, c, b] for a, b, c in raw_ibuf]
 
         vrts = [[t[0], t[1], t[2]] for t in raw_vbuf]
         pvi = self._make_polygon_vertex_index_from_tris(raw_ibuf)
         uv_direct, uv_index = self._build_fbx_uv_layer(raw_vbuf, raw_ibuf)
-        normals, normals_w = self._build_fbx_normals_flat(
-            vrts, raw_ibuf, normal_sign=expected_alignment
-        )
+        normals, normals_w = self._build_fbx_normals_flat(vrts, raw_ibuf)
 
         return {
             "node_type": "mesh",
@@ -1904,7 +1825,9 @@ class NmfSceneConverter:
             elif node_type == "LOCA":
                 processed = self._convert_loca_node(node)
             elif node_type == "MESH":
-                processed = self._convert_mesh_node(node, fold)
+                processed = self._convert_mesh_node(
+                    node, fold, self._is_hierarchy_mirrored(node, index_map, fold)
+                )
             else:
                 processed = None
 
